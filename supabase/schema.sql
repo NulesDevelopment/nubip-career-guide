@@ -1,5 +1,7 @@
 -- НУБіП Career Guide — схема БД (MVP)
 -- Виконайте в SQL Editor проєкту Supabase.
+-- Далі також виконайте supabase/schema-content.sql (факультети / кафедри / quiz)
+-- і npm run seed:content
 
 -- Проходження опитувальника
 create table if not exists public.quiz_submissions (
@@ -21,7 +23,6 @@ create index if not exists quiz_submissions_faculty_slug_idx
 create index if not exists quiz_submissions_created_at_idx
   on public.quiz_submissions (created_at desc);
 
--- Майбутня авторизація (поки не використовується в MVP).
 -- Ролі: super_admin — увесь сайт; faculty_admin — один факультет.
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
@@ -44,9 +45,25 @@ grant all on table public.quiz_submissions to postgres, service_role;
 grant all on table public.profiles to postgres, service_role;
 -- anon/authenticated: без політик RLS нічого не пройде; grant лише для сумісності схеми.
 grant select, insert on table public.quiz_submissions to anon, authenticated;
+grant select on table public.profiles to authenticated;
 
--- Немає політик для anon/authenticated у MVP —
--- доступ лише через SUPABASE_SERVICE_ROLE_KEY на сервері.
+-- Немає політик для anon у MVP —
+-- доступ до profiles/quiz_submissions для адмінки йде через SUPABASE_SERVICE_ROLE_KEY на сервері.
+
+-- -----------------------------------------------------------------------------
+-- Перший super_admin (одноразово вручну):
+-- 1) Authentication → Users → Add user (email + password) АБО зареєструйте себе.
+-- 2) Скопіюйте UUID користувача і виконайте:
+--
+-- insert into public.profiles (id, role, faculty_slug)
+-- values ('USER_UUID_HERE', 'super_admin', null);
+--
+-- Далі нових адмінів запрошуйте з /admin/users (inviteUserByEmail).
+--
+-- Порада: вбудована пошта Supabase Auth має низький ліміт на Free.
+-- Для надійних запрошень: Project Settings → Auth → SMTP Settings → Resend.
+-- Також додайте Redirect URL: https://ваш-домен/admin/auth/callback
+-- -----------------------------------------------------------------------------
 
 -- Міграція з раннього MVP (якщо таблиця вже існувала зі specialty_ids):
 -- alter table public.quiz_submissions rename column specialty_ids to program_ids;

@@ -10,41 +10,60 @@ import type {
   QuizResultNode,
   QuizTree,
 } from "@/data/types";
+import {
+  fetchFacultyBundle,
+  listFacultySlugsFromDb,
+} from "@/lib/content/repository";
 
 const FACULTIES_DIR = path.join(process.cwd(), "src/data/faculties");
 
+async function listFacultySlugsFromFiles(): Promise<string[]> {
+  try {
+    const entries = await readdir(FACULTIES_DIR, { withFileTypes: true });
+    return entries
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+async function importFacultyModule(slug: string): Promise<Faculty> {
+  const [facultyMod, departmentsMod, quizMod] = await Promise.all([
+    import(`./${slug}/faculty`),
+    import(`./${slug}/departments`),
+    import(`./${slug}/quiz`),
+  ]);
+  const info = facultyMod.default as FacultyInfo;
+  return {
+    info,
+    departments: departmentsMod.default as Department[],
+    quiz: quizMod.default as QuizTree,
+  };
+}
+
 /**
- * Сканує src/data/faculties/ і повертає slug-и підпапок.
- * Новий факультет = папка з faculty.ts, departments.ts, quiz.ts.
+ * Slug-и: спочатку Supabase, якщо порожньо/помилка — локальні папки (fallback до seed).
  */
 export async function getFacultySlugs(): Promise<string[]> {
   "use cache";
   cacheLife("max");
   cacheTag("faculties");
 
-  const entries = await readdir(FACULTIES_DIR, { withFileTypes: true });
-  return entries
-    .filter((e) => e.isDirectory())
-    .map((e) => e.name)
-    .sort();
-}
+  try {
+    const fromDb = await listFacultySlugsFromDb();
+    if (fromDb.length > 0) return fromDb;
+  } catch (error) {
+    console.error("getFacultySlugs DB:", error);
+  }
 
-async function importFacultyModule(slug: string): Promise<{
-  info: FacultyInfo;
-  departments: Department[];
-  quiz: QuizTree;
-}> {
-  const [facultyMod, departmentsMod, quizMod] = await Promise.all([
-    import(`./${slug}/faculty`),
-    import(`./${slug}/departments`),
-    import(`./${slug}/quiz`),
-  ]);
-
-  return {
-    info: facultyMod.default as FacultyInfo,
-    departments: departmentsMod.default as Department[],
-    quiz: quizMod.default as QuizTree,
-  };
+  const fromFiles = await listFacultySlugsFromFiles();
+  if (fromFiles.length === 0) {
+    // Cache Components вимагає ≥1 результат у generateStaticParams
+    return ["it"];
+  }
+  return fromFiles;
 }
 
 export function findProgramRef(
@@ -58,10 +77,7 @@ export function findProgramRef(
   return null;
 }
 
-export function programHref(
-  facultySlug: string,
-  ref: ProgramRef,
-): string {
+export function programHref(facultySlug: string, ref: ProgramRef): string {
   const base = `/faculties/${facultySlug}/departments/${ref.department.id}`;
   if (ref.department.programs.length > 1) {
     return `${base}#${ref.program.anchor}`;
@@ -69,24 +85,43 @@ export function programHref(
   return base;
 }
 
-export async function getFaculty(slug: string): Promise<Faculty | null> {
+export async function getFaculty(
+  slug: string,
+  options?: { quiz?: "published" | "draft" },
+): Promise<Faculty | null> {
   "use cache";
   cacheLife("max");
   cacheTag("faculties", `faculty:${slug}`);
 
-  const slugs = await getFacultySlugs();
-  if (!slugs.includes(slug)) return null;
+  try {
+    const fromDb = await fetchFacultyBundle(
+      slug,
+      options?.quiz ?? "published",
+    );
+    if (fromDb) return fromDb;
+  } catch (error) {
+    console.error(`getFaculty DB "${slug}":`, error);
+  }
 
   try {
-    const data = await importFacultyModule(slug);
-    if (data.info.slug !== slug) {
-      throw new Error(
-        `Slug у faculty.ts ("${data.info.slug}") не збігається з папкою ("${slug}")`,
-      );
-    }
-    return data;
+    return await importFacultyModule(slug);
   } catch (error) {
-    console.error(`Не вдалося завантажити факультет "${slug}":`, error);
+    console.error(`getFaculty files "${slug}":`, error);
+    return null;
+  }
+}
+
+/** Чернетка опитувальника (без кешу опублікованого сайту). */
+export async function getFacultyDraft(slug: string): Promise<Faculty | null> {
+  try {
+    const fromDb = await fetchFacultyBundle(slug, "draft");
+    if (fromDb) return fromDb;
+  } catch (error) {
+    console.error(`getFacultyDraft "${slug}":`, error);
+  }
+  try {
+    return await importFacultyModule(slug);
+  } catch {
     return null;
   }
 }
@@ -116,13 +151,10 @@ export async function getDepartment(
   return { faculty, department };
 }
 
-/**
- * Довірена резолюція результату опитувальника на сервері.
- * Клієнт надсилає лише resultNodeId — програми й кафедри з конфігурації.
- */
 export async function resolveQuizResult(
   facultySlug: string,
   resultNodeId: string,
+  options?: { quiz?: "published" | "draft" },
 ): Promise<{
   faculty: Faculty;
   resultNode: QuizResultNode;
@@ -130,7 +162,10 @@ export async function resolveQuizResult(
   programRefs: ProgramRef[];
   departmentIds: string[];
 } | null> {
-  const faculty = await getFaculty(facultySlug);
+  const faculty =
+    options?.quiz === "draft"
+      ? await getFacultyDraft(facultySlug)
+      : await getFaculty(facultySlug);
   if (!faculty) return null;
 
   const node = faculty.quiz.nodes[resultNodeId];
@@ -149,3 +184,5 @@ export async function resolveQuizResult(
 
   return { faculty, resultNode: node, programs, programRefs, departmentIds };
 }
+
+export type { QuizTree };

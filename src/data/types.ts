@@ -1,3 +1,9 @@
+/** Коротка «stat-плитка» для головної */
+export type UniversityStat = {
+  value: string;
+  label: string;
+};
+
 /** Спільна інформація про університет (головна сторінка) */
 export type UniversityInfo = {
   fullName: string;
@@ -5,12 +11,15 @@ export type UniversityInfo = {
   englishName: string;
   status: string;
   foundedYear: number;
+  /** Короткий вступ для абітурієнтів (без ланцюжка перейменувань) */
+  intro: string;
   history: string;
   location: string;
   leadership: string;
   achievements: string;
   strategy: string;
   international: string;
+  stats: UniversityStat[];
 };
 
 /** Контакти факультету */
@@ -76,8 +85,13 @@ export type Department = {
 /** Відповідь на питання опитувальника */
 export type QuizAnswer = {
   text: string;
-  /** ID наступного вузла (питання або результат) */
+  /** ID наступного вузла (питання або результат); генерується автоматично */
   nextId: string;
+  /**
+   * Назва гілки, яку відкриває ця відповідь (для навігації/групування в адмінці).
+   * Задає адмін при першому розгалуженні — не парситься з id.
+   */
+  branchLabel?: string;
 };
 
 /** Вузол-питання */

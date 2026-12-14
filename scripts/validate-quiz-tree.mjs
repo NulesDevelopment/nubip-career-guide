@@ -1,20 +1,37 @@
 /**
- * Валідатор дерева опитувальника факультету.
- * Перевіряє: усі nextId існують; усі programIds — реальні програми;
- * кожен результат досяжний зі старту; глибина гілок = 6;
- * dual-результати (1–2 programIds) узгоджені з даними кафедр.
+ * Валідатор дерева опитувальника.
+ * За замовчуванням читає draft з Supabase; --file — зі старих TS-файлів.
  *
- * Запуск: npm run validate:quiz
- *         npm run validate:quiz -- it
+ * npm run validate:quiz
+ * npm run validate:quiz -- it
+ * npm run validate:quiz -- it --file
  */
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync, existsSync } from "node:fs";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
-const facultySlug = process.argv[2] ?? "it";
+
+const args = process.argv.slice(2);
+const useFile = args.includes("--file");
+const facultySlug = args.find((a) => !a.startsWith("--")) ?? "it";
+
+function loadEnv() {
+  const envPath = path.join(root, ".env.local");
+  if (!existsSync(envPath)) return;
+  for (const line of readFileSync(envPath, "utf8").split("\n")) {
+    if (!line || line.startsWith("#") || !line.includes("=")) continue;
+    const i = line.indexOf("=");
+    const k = line.slice(0, i).trim();
+    const v = line.slice(i + 1).trim();
+    if (!process.env[k]) process.env[k] = v;
+  }
+}
+
+loadEnv();
 
 async function main() {
   const { createJiti } = require("jiti");
@@ -22,189 +39,56 @@ async function main() {
     alias: { "@": path.join(root, "src") },
   });
 
-  const quiz = jiti(
-    path.join(root, `src/data/faculties/${facultySlug}/quiz.ts`),
-  ).default;
-  const departments = jiti(
-    path.join(root, `src/data/faculties/${facultySlug}/departments.ts`),
-  ).default;
+  let quiz;
+  let programIds;
+  let source;
 
-  /** @type {Map<string, string>} programId → departmentId */
-  const programDept = new Map();
-  for (const d of departments) {
-    for (const p of d.programs) {
-      programDept.set(p.id, d.id);
+  if (useFile) {
+    quiz = jiti(
+      path.join(root, `src/data/faculties/${facultySlug}/quiz.ts`),
+    ).default;
+    const departments = jiti(
+      path.join(root, `src/data/faculties/${facultySlug}/departments.ts`),
+    ).default;
+    programIds = new Set();
+    for (const d of departments) {
+      for (const p of d.programs) programIds.add(p.id);
     }
-  }
-  const programIds = new Set(programDept.keys());
-  const errors = [];
-  const warnings = [];
-
-  if (!quiz.startId || !quiz.nodes[quiz.startId]) {
-    errors.push(`startId "${quiz.startId}" відсутній у nodes`);
-  }
-
-  const nodeIds = Object.keys(quiz.nodes);
-  for (const id of nodeIds) {
-    const node = quiz.nodes[id];
-    if (node.id !== id) {
-      errors.push(`Вузол ключ "${id}" ≠ node.id "${node.id}"`);
-    }
-    if (node.type === "question") {
-      if (!node.answers?.length) {
-        errors.push(`Питання "${id}" без відповідей`);
-      }
-      for (const [i, a] of (node.answers ?? []).entries()) {
-        if (!a.nextId) {
-          errors.push(`Питання "${id}" відповідь[${i}] без nextId`);
-        } else if (!quiz.nodes[a.nextId]) {
-          errors.push(
-            `Питання "${id}" відповідь[${i}] → неіснуючий вузол "${a.nextId}"`,
-          );
-        }
-      }
-    } else if (node.type === "result") {
-      if (!node.programIds?.length) {
-        errors.push(`Результат "${id}" без programIds`);
-      }
-      if ((node.programIds?.length ?? 0) > 2) {
-        errors.push(`Результат "${id}" має >2 programIds`);
-      }
-      for (const pid of node.programIds ?? []) {
-        if (!programIds.has(pid)) {
-          errors.push(
-            `Результат "${id}" посилається на невідому програму "${pid}"`,
-          );
-        }
-      }
-      if (!node.explanation?.trim()) {
-        errors.push(`Результат "${id}" без explanation`);
-      }
-    } else {
-      errors.push(`Вузол "${id}" має невідомий type`);
-    }
-  }
-
-  const reachable = new Set();
-  const stack = [quiz.startId];
-  while (stack.length) {
-    const id = stack.pop();
-    if (!id || reachable.has(id) || !quiz.nodes[id]) continue;
-    reachable.add(id);
-    const n = quiz.nodes[id];
-    if (n.type === "question") {
-      for (const a of n.answers) stack.push(a.nextId);
-    }
-  }
-
-  for (const id of nodeIds) {
-    if (!reachable.has(id)) {
-      warnings.push(`Вузол "${id}" недосяжний зі startId`);
-    }
-  }
-
-  const resultIds = nodeIds.filter((id) => quiz.nodes[id].type === "result");
-  for (const id of resultIds) {
-    if (!reachable.has(id)) {
-      errors.push(`Результат "${id}" недосяжний зі старту`);
-    }
-  }
-
-  /** Глибина = кількість питань на шляху від start до result. */
-  function pathQuestionCounts(nodeId, depth, seen, out) {
-    if (seen.has(nodeId)) return;
-    const nextSeen = new Set(seen);
-    nextSeen.add(nodeId);
-    const n = quiz.nodes[nodeId];
-    if (!n) return;
-    if (n.type === "result") {
-      out.push(depth);
-      return;
-    }
-    for (const a of n.answers) {
-      pathQuestionCounts(a.nextId, depth + 1, nextSeen, out);
-    }
-  }
-
-  const depths = [];
-  pathQuestionCounts(quiz.startId, 0, new Set(), depths);
-  const uniqueDepths = [...new Set(depths)].sort((a, b) => a - b);
-  const maxDepth = uniqueDepths.length ? Math.max(...uniqueDepths) : 0;
-  const minDepth = uniqueDepths.length ? Math.min(...uniqueDepths) : 0;
-
-  if (maxDepth !== 6 || minDepth !== 6) {
-    errors.push(
-      `Очікувана глибина рівно 6 питань на кожному шляху; зараз min=${minDepth}, max=${maxDepth}`,
-    );
-  }
-
-  // Кожна гілка q3_* має рівно 2 результати (single + dual / dual-order).
-  const branchStarts = [
-    "q3_f2",
-    "q3_f3",
-    "q3_f7",
-    "q3_f5",
-    "q3_f6",
-    "q3_econ",
-  ];
-  for (const bid of branchStarts) {
-    if (!quiz.nodes[bid]) {
-      errors.push(`Очікуваний старт гілки "${bid}" відсутній`);
-      continue;
-    }
-    const branchResults = new Set();
-    const bstack = [bid];
-    const bseen = new Set();
-    while (bstack.length) {
-      const id = bstack.pop();
-      if (!id || bseen.has(id) || !quiz.nodes[id]) continue;
-      bseen.add(id);
-      const n = quiz.nodes[id];
-      if (n.type === "result") {
-        branchResults.add(id);
-      } else {
-        for (const a of n.answers) bstack.push(a.nextId);
-      }
-    }
-    if (branchResults.size < 2) {
-      warnings.push(
-        `Гілка "${bid}" має лише ${branchResults.size} результат(ів)`,
+    source = "files";
+  } else {
+    const repo = jiti(path.join(root, "src/lib/content/repository.ts"));
+    const faculty = await repo.fetchFacultyBundle(facultySlug, "draft");
+    if (!faculty) {
+      throw new Error(
+        `Немає draft для «${facultySlug}» у БД. Спочатку schema-content.sql і npm run seed:content`,
       );
     }
+    quiz = faculty.quiz;
+    programIds = new Set();
+    for (const d of faculty.departments) {
+      for (const p of d.programs) programIds.add(p.id);
+    }
+    source = "supabase:draft";
   }
 
-  console.log(`Факультет: ${facultySlug}`);
-  console.log(`Вузлів: ${nodeIds.length} (результатів: ${resultIds.length})`);
-  console.log(`Глибина шляхів: ${uniqueDepths.join(", ") || "—"}`);
-  console.log(`Програм у даних: ${programIds.size}`);
-  console.log("\nРезультати → програми (кафедри):");
-  for (const id of resultIds.sort()) {
-    const n = quiz.nodes[id];
-    const mapping = (n.programIds ?? [])
-      .map((pid) => {
-        const dept = programDept.get(pid);
-        return `${pid}${dept ? ` @ ${dept}` : " ⚠?"}`;
-      })
-      .join(" + ");
-    const depts = new Set(
-      (n.programIds ?? []).map((pid) => programDept.get(pid)).filter(Boolean),
-    );
-    const kind =
-      (n.programIds?.length ?? 0) <= 1
-        ? "single"
-        : depts.size === 1
-          ? "same-dept dual"
-          : "cross-dept dual";
-    console.log(`  ${id}: ${mapping} [${kind}]`);
-  }
+  const { validateQuizTree } = jiti(
+    path.join(root, "src/lib/quiz-validate.ts"),
+  );
+  const result = validateQuizTree(quiz, programIds, { expectDepth: 6 });
 
-  if (warnings.length) {
+  console.log(`Факультет: ${facultySlug} (${source})`);
+  console.log(
+    `Вузлів: ${result.nodeCount} (результатів: ${result.resultCount})`,
+  );
+  console.log(`Глибина: min=${result.depthMin}, max=${result.depthMax}`);
+
+  if (result.warnings.length) {
     console.log("\nПопередження:");
-    for (const w of warnings) console.log(`  ⚠ ${w}`);
+    for (const w of result.warnings) console.log(`  ⚠ ${w}`);
   }
-  if (errors.length) {
+  if (result.errors.length) {
     console.log("\nПомилки:");
-    for (const e of errors) console.log(`  ✖ ${e}`);
+    for (const e of result.errors) console.log(`  ✖ ${e}`);
     process.exit(1);
   }
   console.log("\n✔ Дерево валідне");
